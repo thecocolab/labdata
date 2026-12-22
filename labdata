@@ -1,0 +1,834 @@
+#!/bin/bash
+# List, unpack, pack and publish the lab's shared datasets. Run "labdata help".
+set -euo pipefail
+export LC_ALL=C
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+ROOT=$(dirname "$(dirname "$SELF")")
+ARCHIVES=$ROOT/archives
+INCOMING=$ROOT/incoming
+NEARLINE=$(cat "$ROOT/bin/nearline_path")
+ACCOUNT=rrg-kjerbi_cpu
+NAME_PATTERN='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+VERSION_PATTERN='^v[0-9]{4}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?$'
+
+# ---------------------------------------------------------------- messages
+
+say() {
+  echo "labdata: $*" >&2
+}
+
+die() {
+  say "$*"
+  exit 1
+}
+
+human() { # BYTES
+  awk -v b="$1" 'BEGIN {
+    if (b >= 1e12) printf "%.2f TB", b / 1e12
+    else if (b >= 1e9) printf "%.1f GB", b / 1e9
+    else printf "%.1f MB", b / 1e6
+  }'
+}
+
+cmd_help() {
+  cat <<'HELP'
+labdata: use the lab's shared datasets without filling /project
+
+  labdata list                      all datasets, latest version, size, location
+  labdata info NAME                 versions, changes and archives of one dataset
+  labdata files NAME [TEXT]         paths inside a dataset (containing TEXT), without unpacking
+  labdata get NAME [NAME2 ...]      submit a job that unpacks into your scratch
+  labdata tmp NAME [NAME2 ...]      inside a job: unpack to the node's temporary disk
+                                    and print each unpacked folder's path
+  labdata add FOLDER --name NAME --note "what changed" [--split] [--hours N]
+                                    submit a job that packs FOLDER, compares the archive with it,
+                                    and puts the archive in the list of submissions
+  labdata help
+
+Options for get and tmp:
+  --only PATH     unpack only this file or folder of the dataset (repeat for several)
+  --to FOLDER     unpack somewhere else (default for get: $SCRATCH/labdata)
+NAME@v2026-12-21 selects one version; NAME alone means the latest.
+Options for add:
+  --split         one archive per large subfolder; use it above about 200 GB
+  --hours N       time limit of the job (default 12)
+
+In a job script:
+  D=$(labdata tmp camCAN) || exit 1
+  python analyse.py --data "$D"
+
+You can edit and delete unpacked copies. The temporary disk is erased when the job ends.
+
+A dataset whose LOCATION is "nearline" is stored on tape. "get" copies it to your scratch first,
+which can take hours (run it on a login node). "tmp" cannot read it.
+
+Commands that need write access to the archives:
+  labdata incoming                  submissions waiting
+  labdata publish SUBMISSION        check a submission and add it as a new version
+  labdata tonearline NAME [...]     copy to nearline and check the copy; the project copy stays
+  labdata free NAME@VERSION         delete the project copy, only once the nearline copy is on tape
+  labdata fromnearline NAME [...]   bring a dataset back to project
+  labdata catalog                   rewrite DATASETS.md
+HELP
+}
+
+# ---------------------------------------------------------------- datasets
+
+meta() { # FOLDER KEY
+  awk -F'\t' -v key="$2" '$1 == key { print substr($0, length(key) + 2); exit }' "$1/meta.tsv"
+}
+
+versions() { # NAME
+  [ -d "$ARCHIVES/$1" ] || return 0
+  find "$ARCHIVES/$1" -mindepth 1 -maxdepth 1 -type d -name 'v*' -printf '%f\n' | sort -V
+}
+
+dataset_names() {
+  find "$ARCHIVES" -mindepth 2 -maxdepth 2 -type d -name 'v*' -printf '%P\n' \
+    | cut -d/ -f1 | sort -u
+}
+
+resolve() { # NAME or NAME@VERSION; sets DATASET, VERSION and FOLDER
+  DATASET=${1%@*}
+  [[ $DATASET =~ $NAME_PATTERN ]] || die "'$DATASET' is not a valid dataset name"
+  if [[ $1 == *@* ]]; then
+    VERSION=${1#*@}
+  else
+    VERSION=$(versions "$DATASET" | tail -n1)
+    [ -n "$VERSION" ] || die "no dataset called '$DATASET'. Run: labdata list"
+  fi
+  [[ $VERSION =~ $VERSION_PATTERN ]] \
+    || die "'$VERSION' is not a valid version (example: v2026-12-21)"
+  FOLDER=$ARCHIVES/$DATASET/$VERSION
+  [ -d "$FOLDER" ] || die "$DATASET has no version $VERSION. Run: labdata info $DATASET"
+}
+
+archive_names() { # FOLDER
+  sed 's/^[0-9a-f]*  //' "$1/SHA256SUMS"
+}
+
+on_project() { # FOLDER
+  local file
+  while IFS= read -r file; do
+    [ -f "$1/$file" ] || return 1
+  done < <(archive_names "$1")
+}
+
+location() { # FOLDER
+  if ! on_project "$1"; then
+    echo nearline
+  elif [ -f "$1/nearline.tsv" ]; then
+    echo project+nearline
+  else
+    echo project
+  fi
+}
+
+cmd_list() {
+  local name
+  local row='%-28s %-15s %10s %10s %9s  %s\n'
+  printf "$row" DATASET LATEST PACKED UNPACKED ENTRIES LOCATION
+  for name in $(dataset_names); do
+    resolve "$name"
+    printf "$row" "$DATASET" "$VERSION" "$(human "$(meta "$FOLDER" packed_bytes)")" \
+      "$(human "$(meta "$FOLDER" bytes)")" "$(meta "$FOLDER" entries)" "$(location "$FOLDER")"
+  done
+}
+
+cmd_info() {
+  [ $# = 1 ] || die "usage: labdata info NAME"
+  local version
+  resolve "$1"
+  echo "$DATASET, latest version at the top"
+  for version in $(versions "$DATASET" | tac); do
+    resolve "$DATASET@$version"
+    echo
+    echo "$version  packed by $(meta "$FOLDER" packed_by)," \
+      "published by $(meta "$FOLDER" published_by)"
+    echo "  change:   $(meta "$FOLDER" note)"
+    echo "  size:     $(human "$(meta "$FOLDER" packed_bytes)") packed," \
+      "$(human "$(meta "$FOLDER" bytes)") unpacked, $(meta "$FOLDER" entries) files and folders"
+    echo "  location: $(location "$FOLDER")"
+    echo "  archives: $FOLDER"
+    archive_names "$FOLDER" | sed 's/^/            /'
+  done
+}
+
+cmd_files() {
+  [ $# -ge 1 ] || die "usage: labdata files NAME [TEXT]"
+  resolve "$1"
+  zcat "$FOLDER/contents.tsv.gz" | TEXT="${2:-}" awk -F'\t' '
+    ENVIRON["TEXT"] == "" || index($4, ENVIRON["TEXT"]) { print $4 }'
+}
+
+# ---------------------------------------------------------------- running work
+
+submit() { # JOB_NAME CPUS MEMORY HOURS COMMAND...
+  local name=$1
+  local cpus=$2
+  local memory=$3
+  local hours=$4
+  local logs=$SCRATCH/labdata/logs
+  local command
+  local id
+  shift 4
+  command=$(printf '%q ' "$@")
+  mkdir -p "$logs"
+  id=$(sbatch --parsable --account="$ACCOUNT" --job-name="$name" --cpus-per-task="$cpus" \
+    --mem="$memory" --time="$hours:00:00" --output="$logs/%x_%j.log" --wrap="$command") \
+    || die "the job was refused"
+  id=${id%%;*}
+  echo "Submitted job $id."
+  echo "Progress: squeue -j $id    Log: $logs/${name}_$id.log"
+}
+
+run_in_background() { # NAME COMMAND...; continues after logout
+  local logs=$SCRATCH/labdata/logs
+  local log
+  log=$logs/$1_$(date +%F_%H%M%S)_$$.log
+  shift
+  mkdir -p "$logs"
+  nohup setsid nice "$@" > "$log" 2>&1 < /dev/null &
+  echo "Started on this login node. It continues if you log out."
+  echo "Log: $log"
+  echo "If it is interrupted, run the same command again: finished files are kept."
+}
+
+job_hours() { # BYTES ENTRIES; from 40 MB/s and 100 entries/s, between 1 and 24
+  awk -v bytes="$1" -v entries="$2" 'BEGIN {
+    hours = int((bytes / 40e6 + entries / 100) / 3600) + 1
+    print (hours > 24 ? 24 : hours)
+  }'
+}
+
+require_nearline() {
+  [ -d "$NEARLINE" ] || die "nearline is not visible from here. Run this on a login node"
+}
+
+require_write_access() {
+  [ -w "$ARCHIVES" ] || die "this command needs write access to $ARCHIVES"
+}
+
+copy_checked() { # SOURCE DESTINATION SHA256; reads the copy back before giving it its name
+  local part=$2.part.$$
+  if [ -f "$2" ] && [ "$(sha256sum < "$2" | cut -d' ' -f1)" = "$3" ]; then
+    return 0
+  fi
+  cp --no-preserve=all "$1" "$part"
+  if [ "$(sha256sum < "$part" | cut -d' ' -f1)" != "$3" ]; then
+    rm -f "$part"
+    die "the copy of $1 does not match its checksum"
+  fi
+  chmod 440 "$part"
+  mv -f "$part" "$2"
+}
+
+# ---------------------------------------------------------------- unpacking
+
+parse_unpack_options() { # sets NAMES, ONLY and TO
+  NAMES=()
+  ONLY=()
+  TO=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --only | --to)
+        [ $# -ge 2 ] || die "option $1 needs a value"
+        if [ "$1" = --to ]; then
+          TO=$2
+        else
+          ONLY+=("${2%/}")
+        fi
+        shift 2
+        ;;
+      -*)
+        die "unknown option $1"
+        ;;
+      *)
+        NAMES+=("$1")
+        shift
+        ;;
+    esac
+  done
+  [ ${#NAMES[@]} -gt 0 ] || die "give at least one dataset name"
+  if [ ${#ONLY[@]} -gt 0 ] && [ ${#NAMES[@]} -gt 1 ]; then
+    die "--only works with one dataset at a time"
+  fi
+}
+
+selection() { # rows of the contents list (archive, type, bytes, path) that --only keeps
+  zcat "$FOLDER/contents.tsv.gz" | ONLY_PATHS="$(printf '%s\n' "${ONLY[@]}")" awk -F'\t' '
+    BEGIN { count = split(ENVIRON["ONLY_PATHS"], only, "\n") }
+    {
+      keep = (count == 0)
+      for (i = 1; i <= count && !keep; i++)
+        keep = ($4 == only[i] || index($4, only[i] "/") == 1)
+      if (keep) print
+    }'
+}
+
+selection_size() { # sets ENTRIES and BYTES
+  read -r ENTRIES BYTES < <(selection | awk -F'\t' '
+    $2 == "f" { bytes += $3 }
+    END { printf "%d %.0f\n", NR, bytes }')
+  [ "$ENTRIES" -gt 0 ] || die "nothing in $DATASET matches --only. See: labdata files $DATASET"
+}
+
+selected_archives() {
+  selection | cut -f1 | sort -u
+}
+
+fetched_folder() { # where get puts archives copied from nearline
+  echo "$SCRATCH/labdata/.from_nearline/${DATASET}_$VERSION"
+}
+
+check_scratch_files() { # ENTRIES; diskusage_report prints "859K/1000K"
+  local room
+  room=$(diskusage_report --scratch | grep -m1 "/scratch (user $USER)" \
+    | grep -oE '[0-9]+K */ *[0-9]+K' | tr -d 'K ' | awk -F/ '{ print ($2 - $1) * 1000 }') || true
+  if [ -z "$room" ]; then
+    say "could not read your scratch file limit; continuing without checking it"
+  elif [ "$1" -ge "$room" ]; then
+    die "your scratch has room for about $room more files; this needs $1. Delete some, or use tmp"
+  fi
+}
+
+cmd_get() {
+  parse_unpack_options "$@"
+  local name path hours
+  local entries=0
+  local bytes=0
+  local nearline=()
+  local options=()
+  TO=$(realpath -m "${TO:-$SCRATCH/labdata}")
+  case $TO/ in
+    /project/* | "$HOME"/*)
+      die "unpack into scratch: /project and /home have low limits on the number of files"
+      ;;
+  esac
+  for name in "${NAMES[@]}"; do
+    resolve "$name"
+    selection_size
+    entries=$((entries + ENTRIES))
+    bytes=$((bytes + BYTES))
+    options+=("$DATASET@$VERSION")
+    on_project "$FOLDER" || nearline+=("$DATASET")
+  done
+  for path in "${ONLY[@]}"; do
+    options+=(--only "$path")
+  done
+  echo "To unpack: $entries files and folders, $(human "$bytes"), into $TO"
+  check_scratch_files "$entries"
+  hours=$(job_hours "$bytes" "$entries")
+  if [ ${#nearline[@]} = 0 ]; then
+    submit labdata_get 4 8G "$hours" "$SELF" _unpack --to "$TO" "${options[@]}"
+    return
+  fi
+  require_nearline
+  echo "On nearline: ${nearline[*]}. The archives are copied to your scratch, which can take hours"
+  echo "if they are only on tape. The unpacking job is submitted after the copy."
+  run_in_background labdata_fetch "$SELF" _fetch "$hours" --to "$TO" "${options[@]}"
+}
+
+cmd_tmp() {
+  [ -n "${SLURM_TMPDIR:-}" ] || die "'tmp' works only inside a job. Elsewhere use: labdata get"
+  cmd__unpack --to "$SLURM_TMPDIR/labdata" "$@"
+}
+
+cmd__fetch() { # HOURS UNPACK_OPTIONS...; copies archives from nearline, then submits the job
+  local hours=$1
+  local name file folder
+  shift
+  parse_unpack_options "$@"
+  for name in "${NAMES[@]}"; do
+    resolve "$name"
+    if on_project "$FOLDER"; then
+      continue
+    fi
+    folder=$(fetched_folder)
+    mkdir -p "$folder"
+    for file in $(selected_archives); do
+      if [ ! -f "$folder/$file" ]; then
+        say "copying $file from nearline"
+        cp --no-preserve=all "$NEARLINE/$DATASET/$VERSION/$file" "$folder/$file.part"
+        mv "$folder/$file.part" "$folder/$file"
+      fi
+    done
+  done
+  submit labdata_get 4 8G "$hours" "$SELF" _unpack "$@"
+}
+
+check_fetched() { # FOLDER_WITH_COPIES ARCHIVE...
+  local folder=$1
+  local file
+  shift
+  for file in "$@"; do
+    [ -f "$folder/$file" ] || die "$DATASET $VERSION is on nearline, which jobs cannot read." \
+      "On a login node run: labdata get $DATASET@$VERSION"
+    if ! grep -F "  $file" "$FOLDER/SHA256SUMS" | (cd "$folder" && sha256sum --quiet -c -); then
+      rm -f "$folder/$file"
+      die "the copy of $file does not match its checksum. Run labdata get again"
+    fi
+  done
+}
+
+write_member_lists() { # FOLDER; for each archive, the --only paths to extract from it
+  local top path archive
+  top=$(meta "$FOLDER" topdir)
+  for path in "${ONLY[@]}"; do
+    archive=$(selection | ONLY_PATH="$path" awk -F'\t' '$4 == ENVIRON["ONLY_PATH"] { print $1 }')
+    [ -n "$archive" ] || die "'$path' is not in $DATASET"
+    printf '%s/%s\0' "$top" "$path" >> "$1/$archive"
+  done
+}
+
+unpack_dataset() { # NAME; unpacks into TO and prints the folder
+  local output work source free count
+  local archives=()
+  resolve "$1"
+  output=$TO/${DATASET}_$VERSION
+  if [ ${#ONLY[@]} -gt 0 ]; then
+    output=$output.subset
+  elif [ -d "$output" ]; then
+    say "$output already exists and is not unpacked again"
+    echo "$output"
+    return
+  fi
+  selection_size
+  free=$(df --output=avail -B1 "$TO" | tail -n1)
+  [ "$BYTES" -lt "$free" ] || die "$TO has $(human "$free") free; $DATASET needs $(human "$BYTES")"
+  mapfile -t archives < <(selected_archives)
+  source=$FOLDER
+  if ! on_project "$FOLDER"; then
+    source=$(fetched_folder)
+    check_fetched "$source" "${archives[@]}"
+  fi
+  work=$(mktemp -d "$TO/.unpacking_${DATASET}_XXXXXX")
+  trap 'rm -rf "$work"' EXIT
+  mkdir "$work/data" "$work/members"
+  write_member_lists "$work/members"
+  say "unpacking $DATASET $VERSION ($ENTRIES files and folders, $(human "$BYTES"))"
+  printf '%s\n' "${archives[@]}" | xargs -P "${SLURM_CPUS_PER_TASK:-1}" -I{} \
+    "$SELF" _extract "$source/{}" "$work/data" "$work/members/{}" >&2 \
+    || die "unpacking $DATASET failed; nothing was kept"
+  find "$work/data" ! -type l ! -perm -u+rw -exec chmod u+rwX {} +
+  if [ ${#ONLY[@]} = 0 ]; then
+    count=$(find "$work/data" -mindepth 1 -printf x | wc -c)
+    [ "$count" = "$ENTRIES" ] || die "$DATASET: $count entries unpacked, $ENTRIES expected"
+    mv -T "$work/data" "$output"
+  else
+    mkdir -p "$output"
+    cp -a "$work/data/." "$output/"
+  fi
+  rm -rf "$work"
+  trap - EXIT
+  if [ "$source" != "$FOLDER" ]; then
+    (cd "$source" && rm -f "${archives[@]}")
+  fi
+  say "done: $output"
+  echo "$output"
+}
+
+cmd__unpack() {
+  parse_unpack_options "$@"
+  local name
+  mkdir -p "$TO"
+  for name in "${NAMES[@]}"; do
+    unpack_dataset "$name"
+  done
+}
+
+cmd__extract() { # ARCHIVE DESTINATION MEMBER_LIST; without a list, extracts everything
+  local members=()
+  if [ -f "$3" ]; then
+    members=(--null -T "$3")
+  fi
+  zstd -dqc "$1" \
+    | tar -xf - -C "$2" --strip-components=1 --no-same-permissions "${members[@]}"
+}
+
+# ---------------------------------------------------------------- packing
+
+cmd_add() {
+  local source=""
+  local name=""
+  local note=""
+  local split=no
+  local hours=12
+  local version today number
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --split)
+        split=yes
+        shift
+        ;;
+      --name | --note | --hours)
+        [ $# -ge 2 ] || die "option $1 needs a value"
+        printf -v "${1#--}" '%s' "$2"
+        shift 2
+        ;;
+      -*)
+        die "unknown option $1"
+        ;;
+      *)
+        [ -z "$source" ] || die "give one folder at a time"
+        source=$1
+        shift
+        ;;
+    esac
+  done
+  [ -d "$source" ] || die "usage: labdata add FOLDER --name NAME --note \"what changed\" [--split]"
+  [ -n "$note" ] || die "add --note \"what the dataset is, or what changed in this version\""
+  [[ $hours =~ ^[0-9]+$ ]] || die "--hours needs a whole number"
+  if [[ ! $name =~ $NAME_PATTERN ]] || [[ $name == *__* ]]; then
+    die "give a --name made of letters, digits and . _ - (without two underscores in a row)"
+  fi
+  source=$(realpath "$source")
+  note=$(printf '%s' "$note" | tr '\t\n\r' '   ')
+  today=v$(date +%F)
+  version=$today
+  number=2
+  while [ -e "$ARCHIVES/$name/$version" ] \
+    || compgen -G "$INCOMING/${name}__${version}__*" > /dev/null; do
+    version=$today.$number
+    number=$((number + 1))
+  done
+  submit labdata_add 8 32G "$hours" "$SELF" _pack "$source" "$name" "$version" "$split" "$note"
+  echo "After the job, $name $version is a submission, to be published. Your folder is not changed."
+}
+
+list_source() { # TOP WORK; writes type, bytes and path of everything in TOP
+  local odd
+  odd=$(find "$1" -name $'*[\n\t]*' -print -quit)
+  [ -z "$odd" ] || die "a file name contains a tab or a line break; rename the file"
+  find "$1" -mindepth 1 -printf '%y\t%s\t%P\n' > "$2/source.tsv" || die "some files cannot be read"
+  [ -s "$2/source.tsv" ] || die "the folder is empty"
+  if grep -qvE '^[fdl]' "$2/source.tsv"; then
+    die "the folder contains sockets, pipes or devices"
+  fi
+}
+
+list_large_folders() { # WORK; subfolders with 300 or more entries, or 1 GB or more
+  awk -F'\t' '
+    {
+      child = $3
+      sub(/\/.*/, "", child)
+      entries[child]++
+      if ($1 == "f") bytes[child] += $2
+      if ($1 == "d" && child == $3) folder[child] = 1
+    }
+    END {
+      for (child in folder)
+        if (entries[child] >= 300 || bytes[child] >= 1e9) print child
+    }' "$1/source.tsv" | sort
+}
+
+assign_archives() { # WORK PREFIX SPLIT; writes contents.tsv: archive, type, bytes, path
+  local child label
+  local -A used=([rest]=1)
+  : > "$1/large.tsv"
+  if [ "$3" = yes ]; then
+    while IFS= read -r child; do
+      label=$(printf '%s' "$child" | tr -c 'A-Za-z0-9._-' '_')
+      while [ -n "${used[$label]:-}" ]; do
+        label=${label}_
+      done
+      used[$label]=1
+      printf '%s__%s.tar.zst\t%s\n' "$2" "$label" "$child" >> "$1/large.tsv"
+    done < <(list_large_folders "$1")
+    label=$2__rest.tar.zst
+  else
+    label=$2.tar.zst
+  fi
+  OTHERS="$label" awk -F'\t' '
+    FILENAME == ARGV[1] { archive[$2] = $1; next }
+    {
+      child = $3
+      sub(/\/.*/, "", child)
+      print (child in archive ? archive[child] : ENVIRON["OTHERS"]) "\t" $0
+    }' "$1/large.tsv" "$1/source.tsv" > "$1/contents.tsv"
+}
+
+write_meta() { # OUTPUT DATASET VERSION TOP SOURCE NOTE
+  {
+    printf 'dataset\t%s\nversion\t%s\npacked_by\t%s\n' "$2" "$3" "$USER"
+    printf 'topdir\t%s\nsource\t%s\n' "$4" "$5"
+    awk -F'\t' '
+      $2 == "f" { files++; bytes += $3 }
+      END { printf "entries\t%d\nfiles\t%d\nbytes\t%.0f\n", NR, files, bytes }
+    ' "$1/.work/contents.tsv"
+    printf 'packed_bytes\t%s\nnote\t%s\n' "$(cat "$1"/*.tar.zst | wc -c)" "$6"
+  } > "$1/meta.tsv"
+}
+
+cmd__pack() { # SOURCE DATASET VERSION SPLIT NOTE
+  local source=$1
+  local submission=$2__$3__$USER
+  local output=$INCOMING/.packing_$submission
+  local work=$output/.work
+  local top count
+  local parallel=1
+  top=$(basename "$source")
+  mkdir "$output"
+  trap 'rm -rf "$output"' EXIT
+  mkdir "$work"
+  cd "$(dirname "$source")"
+  list_source "$top" "$work"
+  assign_archives "$work" "$2_$3" "$4"
+  cut -f1 "$work/contents.tsv" | sort -u > "$work/archives.txt"
+  count=$(wc -l < "$work/archives.txt")
+  if [ "$count" -gt 1 ]; then
+    parallel=4
+  fi
+  say "packing $(wc -l < "$work/contents.tsv") files and folders of $source into $count archive(s)"
+  xargs -P "$parallel" -I{} "$SELF" _pack_archive "$output" {} "$top" "$parallel" \
+    < "$work/archives.txt" || die "packing or a check failed; nothing was sent"
+  cat "$work"/*.sha256 > "$output/SHA256SUMS"
+  write_meta "$output" "$2" "$3" "$top" "$source" "$5"
+  gzip -c "$work/contents.tsv" > "$output/contents.tsv.gz"
+  rm -rf "$work"
+  chmod 440 "$output"/*
+  mv -T "$output" "$INCOMING/$submission"
+  trap - EXIT
+  say "all checks passed. To publish it: labdata publish $submission"
+}
+
+archive_members() { # ARCHIVE
+  zstd -dqc "$1" | tar -tf - --quoting-style=literal | sed 's:/$::; s:^[^/]*/::' | sort
+}
+
+expected_members() { # ARCHIVE_NAME; reads the contents list on standard input
+  ARCHIVE="$1" awk -F'\t' '$1 == ENVIRON["ARCHIVE"] { print $4 }' | sort
+}
+
+cmd__pack_archive() { # OUTPUT ARCHIVE TOP PARALLEL; runs in the folder that contains TOP
+  local archive=$1/$2
+  local work=$1/.work
+  local threads=$((SLURM_CPUS_PER_TASK / $4))
+  expected_members "$2" < "$work/contents.tsv" > "$work/$2.members"
+  TOP="$3" awk '{ printf "%s/%s%c", ENVIRON["TOP"], $0, 0 }' "$work/$2.members" \
+    | tar -cf - --null --no-recursion -T - \
+    | zstd -q -T"$threads" -9 --long=27 -o "$archive"
+  archive_members "$archive" | cmp - "$work/$2.members" || die "$2: names differ from the source"
+  zstd -dqc "$archive" | tar -df - || die "$2: contents differ from the source"
+  (cd "$1" && sha256sum "$2") > "$work/$2.sha256"
+  say "$2 packed and equal to the source"
+}
+
+# ---------------------------------------------------------------- publishing
+
+cmd_incoming() {
+  require_write_access
+  local folder
+  for folder in "$INCOMING"/*__*__*/; do
+    if [ -d "$folder" ]; then
+      echo "$(basename "$folder")  $(human "$(meta "$folder" packed_bytes)")" \
+        " $(meta "$folder" note)"
+    fi
+  done
+}
+
+cmd_publish() {
+  require_write_access
+  [ $# = 1 ] || die "usage: labdata publish SUBMISSION (see: labdata incoming)"
+  local name=${1%/}
+  local folder=$INCOMING/$name
+  if [[ $name == */* ]] || [ -L "$folder" ] || [ ! -d "$folder" ]; then
+    die "no submission '$name'. Run: labdata incoming"
+  fi
+  # the job reads the archives three times: copy, checksum and list of members
+  submit labdata_publish 4 8G "$(job_hours "$(($(meta "$folder" packed_bytes) * 3))" 0)" \
+    "$SELF" _publish "$name"
+}
+
+check_submission() { # FOLDER DATASET VERSION USER
+  local archive
+  if [ "$(meta "$1" dataset)" != "$2" ] || [ "$(meta "$1" version)" != "$3" ] \
+    || [ "$(meta "$1" packed_by)" != "$4" ]; then
+    die "meta.tsv does not match the name of the submission"
+  fi
+  (cd "$1" && sha256sum --quiet -c SHA256SUMS) || die "an archive does not match its checksum"
+  diff <(find "$1" -name '*.tar.zst' -printf '%f\n' | sort) <(archive_names "$1" | sort) \
+    || die "the archives and SHA256SUMS differ"
+  for archive in $(archive_names "$1"); do
+    cmp <(archive_members "$1/$archive") \
+      <(zcat "$1/contents.tsv.gz" | expected_members "$archive") \
+      || die "$archive does not match contents.tsv.gz"
+  done
+}
+
+cmd__publish() { # SUBMISSION
+  local submission=$INCOMING/$1
+  local dataset=${1%%__*}
+  local user=${1##*__}
+  local version=${1#*__}
+  local work file name
+  version=${version%__*}
+  if [[ ! $dataset =~ $NAME_PATTERN ]] || [[ ! $version =~ $VERSION_PATTERN ]]; then
+    die "'$1' is not a valid submission name"
+  fi
+  [ "$(stat -c %U "$submission")" = "$user" ] || die "the submission does not belong to $user"
+  [ ! -e "$ARCHIVES/$dataset/$version" ] || die "$dataset $version is already published"
+  work=$ARCHIVES/$dataset/.publishing_$version
+  mkdir -p "$ARCHIVES/$dataset"
+  mkdir "$work"
+  trap 'rm -rf "$work"' EXIT
+  for file in "$submission"/*; do
+    name=$(basename "$file")
+    if [ -L "$file" ] || [ ! -f "$file" ]; then
+      die "$name is not a regular file"
+    fi
+    case $name in
+      meta.tsv | SHA256SUMS | contents.tsv.gz | "${dataset}_$version"*.tar.zst)
+        cp --no-preserve=all "$file" "$work/$name"
+        ;;
+      *)
+        die "$name does not belong in a submission"
+        ;;
+    esac
+  done
+  check_submission "$work" "$dataset" "$version" "$user"
+  printf 'published_by\t%s\npublished_on\t%s\n' "$USER" "$(date +%F)" >> "$work/meta.tsv"
+  chmod 440 "$work"/*
+  mv -T "$work" "$ARCHIVES/$dataset/$version"
+  trap - EXIT
+  cmd_catalog
+  say "published $dataset $version"
+  rm -f "$submission"/{meta.tsv,SHA256SUMS,contents.tsv.gz} \
+    "$submission/${dataset}_$version"*.tar.zst
+  rmdir "$submission"
+}
+
+print_catalog() {
+  local name version
+  echo "# Lab shared datasets"
+  echo
+  echo "\`labdata\` writes this file after each publication, and replaces any edit made by hand."
+  echo "Commands: \`$ROOT/bin/labdata help\`"
+  echo
+  echo "| Dataset | Latest version | Packed | Unpacked | Files and folders | Location | Packed by |"
+  echo "|---|---|---|---|---|---|---|"
+  for name in $(dataset_names); do
+    resolve "$name"
+    echo "| $DATASET | $VERSION | $(human "$(meta "$FOLDER" packed_bytes)")" \
+      "| $(human "$(meta "$FOLDER" bytes)") | $(meta "$FOLDER" entries)" \
+      "| $(location "$FOLDER") | $(meta "$FOLDER" packed_by) |"
+  done
+  echo
+  echo "## Changes"
+  for name in $(dataset_names); do
+    echo
+    echo "### $name"
+    echo
+    for version in $(versions "$name" | tac); do
+      resolve "$name@$version"
+      echo "- **$version** ($(meta "$FOLDER" packed_by)): $(meta "$FOLDER" note)"
+    done
+  done
+}
+
+cmd_catalog() {
+  require_write_access
+  local file
+  exec 9>> "$ARCHIVES/.catalog.lock"
+  flock 9
+  file=$(mktemp "$ARCHIVES/.catalog_XXXXXX")
+  print_catalog > "$file"
+  chmod 640 "$file"
+  mv -f "$file" "$ARCHIVES/DATASETS.md"
+}
+
+# ---------------------------------------------------------------- nearline
+
+cmd_tonearline() {
+  require_write_access
+  require_nearline
+  [ $# -ge 1 ] || die "usage: labdata tonearline NAME [...]"
+  local name
+  for name in "$@"; do
+    resolve "$name"
+    on_project "$FOLDER" || die "$DATASET $VERSION is only on nearline"
+  done
+  run_in_background labdata_tonearline "$SELF" _tonearline "$@"
+}
+
+cmd__tonearline() {
+  local name sum file folder record
+  for name in "$@"; do
+    resolve "$name"
+    folder=$NEARLINE/$DATASET/$VERSION
+    mkdir -p "$folder"
+    while read -r sum file; do
+      say "copying $file to nearline"
+      copy_checked "$FOLDER/$file" "$folder/$file" "$sum"
+    done < "$FOLDER/SHA256SUMS"
+    for file in SHA256SUMS meta.tsv contents.tsv.gz; do
+      install -m 440 "$FOLDER/$file" "$folder/$file"
+    done
+    record=$FOLDER/.nearline.$$
+    printf 'path\t%s\nchecked_on\t%s\nby\t%s\n' "$folder" "$(date +%F)" "$USER" > "$record"
+    chmod 440 "$record"
+    mv -f "$record" "$FOLDER/nearline.tsv"
+    say "$DATASET $VERSION is on nearline and matches its checksums. The project copy is kept."
+  done
+  cmd_catalog
+}
+
+cmd_free() {
+  require_write_access
+  require_nearline
+  if [ $# != 1 ] || [[ $1 != *@* ]]; then
+    die "usage: labdata free NAME@VERSION (the version is required)"
+  fi
+  local file copy answer
+  resolve "$1"
+  on_project "$FOLDER" || die "$DATASET $VERSION has no complete project copy"
+  [ -f "$FOLDER/nearline.tsv" ] || die "run this before: labdata tonearline $DATASET@$VERSION"
+  for file in $(archive_names "$FOLDER"); do
+    copy=$NEARLINE/$DATASET/$VERSION/$file
+    [ "$(stat -c %s "$copy")" = "$(stat -c %s "$FOLDER/$file")" ] || die "$file: sizes differ"
+    lfs hsm_state "$copy" | grep -q ' archived' \
+      || die "$file is not on tape yet. The system writes it to tape later; try again tomorrow"
+  done
+  echo "This deletes the project copy of $DATASET $VERSION and keeps the nearline copy."
+  read -r -p "Type the dataset name to confirm: " answer || true
+  [ "$answer" = "$DATASET" ] || die "not confirmed; nothing was deleted"
+  for file in $(archive_names "$FOLDER"); do
+    rm -f "$FOLDER/$file"
+  done
+  cmd_catalog
+  say "$DATASET $VERSION is now only on nearline"
+}
+
+cmd_fromnearline() {
+  require_write_access
+  require_nearline
+  [ $# -ge 1 ] || die "usage: labdata fromnearline NAME [...]"
+  local name
+  for name in "$@"; do
+    resolve "$name"
+  done
+  run_in_background labdata_fromnearline "$SELF" _fromnearline "$@"
+}
+
+cmd__fromnearline() {
+  local name sum file
+  for name in "$@"; do
+    resolve "$name"
+    while read -r sum file; do
+      say "copying $file to project"
+      copy_checked "$NEARLINE/$DATASET/$VERSION/$file" "$FOLDER/$file" "$sum"
+    done < "$FOLDER/SHA256SUMS"
+    say "$DATASET $VERSION is back on project"
+  done
+  cmd_catalog
+}
+
+# ---------------------------------------------------------------- start
+
+command=${1:-help}
+if [ $# -gt 0 ]; then
+  shift
+fi
+[ "$(type -t "cmd_$command")" = function ] || die "unknown command '$command'. Run: labdata help"
+"cmd_$command" "$@"
